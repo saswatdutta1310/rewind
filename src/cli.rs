@@ -48,6 +48,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    Status,
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -64,6 +65,7 @@ pub fn run(cli: Cli) -> Result<()> {
         } => cmd_restore(&root, &spec, file.as_deref(), dry_run),
         Command::Watch => cmd_watch(&root),
         Command::Run { command } => cmd_run(&root, &command),
+        Command::Status => cmd_status(&root),
     }
 }
 
@@ -193,6 +195,24 @@ fn cmd_run(root: &Path, command: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_status(root: &Path) -> Result<()> {
+    let store = Store::open(root)?;
+    let history = store.load_history()?;
+    let Some(latest) = history.last() else {
+        println!("no snapshots yet");
+        return Ok(());
+    };
+
+    let scan = snapshot::scan(root, None)?;
+    print_skipped(&scan.skipped);
+    let changes = snapshot::compare(&latest.files, &scan.files);
+    println!("{}", format_status_header(latest, &changes, Utc::now()));
+    if !changes.is_empty() {
+        ui::print_changes(&changes, usize::MAX);
+    }
+    Ok(())
+}
+
 fn print_skipped(skipped: &[String]) {
     for item in skipped {
         eprintln!("skipped: {item}");
@@ -216,6 +236,18 @@ pub fn format_log_line(snap: &Snapshot, changed_files: usize, now: DateTime<Utc>
     let time = ui::dim(&ui::relative_time(snap.timestamp, now));
     let count = ui::plural(changed_files, "file");
     format!("{id}  {time}  {}  ({count} changed)", snap.message)
+}
+
+pub fn format_status_header(snap: &Snapshot, changes: &Changes, now: DateTime<Utc>) -> String {
+    if changes.is_empty() {
+        format!("clean, matches #{}", snap.id)
+    } else {
+        format!(
+            "On #{} ({})",
+            snap.id,
+            ui::relative_time(snap.timestamp, now)
+        )
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +303,31 @@ mod tests {
         assert_eq!(
             format_log_line(&snap, 3, now),
             "#2  5m ago  add cli  (3 files changed)"
+        );
+    }
+
+    #[test]
+    fn formats_status_clean_and_dirty() {
+        colored::control::set_override(false);
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let then = now - chrono::Duration::minutes(5);
+        let snap = sample_snapshot(12, "work", then);
+
+        let empty = Changes::default();
+        assert_eq!(
+            format_status_header(&snap, &empty, now),
+            "clean, matches #12"
+        );
+
+        let dirty = Changes {
+            added: vec!["new.rs".into()],
+            modified: vec!["main.rs".into()],
+            deleted: vec!["old.rs".into()],
+        };
+        assert_eq!(format_status_header(&snap, &dirty, now), "On #12 (5m ago)");
+        assert_eq!(
+            ui::format_changes(&dirty, usize::MAX),
+            vec!["+ new.rs", "~ main.rs", "- old.rs"]
         );
     }
 }
