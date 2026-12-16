@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use colored::Colorize;
 use std::io::IsTerminal;
 
+use crate::snapshot::Changes;
+
 pub fn init() {
     #[cfg(windows)]
     let _ = colored::control::set_virtual_terminal(true);
@@ -80,7 +82,6 @@ pub fn human_size(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-#[allow(dead_code)]
 pub fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
@@ -89,9 +90,34 @@ pub fn plural(n: usize, word: &str) -> String {
     }
 }
 
+pub fn format_changes(changes: &Changes, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let total = changes.total();
+    let entries = changes
+        .added
+        .iter()
+        .map(|p| green(&format!("+ {p}")))
+        .chain(changes.modified.iter().map(|p| yellow(&format!("~ {p}"))))
+        .chain(changes.deleted.iter().map(|p| red(&format!("- {p}"))));
+
+    for line in entries.take(max) {
+        lines.push(line);
+    }
+    if total > max {
+        lines.push(dim(&format!("... and {} more", total - max)));
+    }
+    lines
+}
+
+pub fn print_changes(changes: &Changes, max: usize) {
+    for line in format_changes(changes, max) {
+        eprintln!("{line}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{human_size, plural, relative_time};
+    use super::{Changes, human_size, plural, relative_time};
     use chrono::{TimeZone, Utc};
 
     #[test]
@@ -148,5 +174,17 @@ mod tests {
         assert_eq!(plural(0, "file"), "0 files");
         assert_eq!(plural(1, "file"), "1 file");
         assert_eq!(plural(3, "file"), "3 files");
+    }
+
+    #[test]
+    fn formats_and_truncates_changes() {
+        colored::control::set_override(false);
+        let changes = Changes {
+            added: vec!["a.txt".into(), "b.txt".into()],
+            modified: vec!["c.txt".into()],
+            deleted: vec!["d.txt".into()],
+        };
+        let lines = super::format_changes(&changes, 2);
+        assert_eq!(lines, vec!["+ a.txt", "+ b.txt", "... and 2 more"]);
     }
 }

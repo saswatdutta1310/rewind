@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 
 use crate::diff;
+use crate::run;
 use crate::snapshot::{self, Changes};
 use crate::store::{Snapshot, Store};
 use crate::ui;
@@ -43,6 +44,10 @@ enum Command {
         dry_run: bool,
     },
     Watch,
+    Run {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -58,6 +63,7 @@ pub fn run(cli: Cli) -> Result<()> {
             dry_run,
         } => cmd_restore(&root, &spec, file.as_deref(), dry_run),
         Command::Watch => cmd_watch(&root),
+        Command::Run { command } => cmd_run(&root, &command),
     }
 }
 
@@ -176,6 +182,15 @@ fn cmd_restore(root: &Path, spec: &str, file: Option<&str>, dry_run: bool) -> Re
 fn cmd_watch(root: &Path) -> Result<()> {
     let store = Store::open(root)?;
     watcher::watch(&store, root)
+}
+
+fn cmd_run(root: &Path, command: &[String]) -> Result<()> {
+    let store = Store::open(root)?;
+    let code = run::execute(&store, root, command)?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn print_skipped(skipped: &[String]) {
