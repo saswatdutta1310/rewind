@@ -1,8 +1,11 @@
+mod ui;
+
 fn version_string() -> String {
     format!("rewind {}", env!("CARGO_PKG_VERSION"))
 }
 
 fn main() {
+    ui::init();
     println!("{}", version_string());
 }
 
