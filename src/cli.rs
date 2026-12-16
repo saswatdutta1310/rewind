@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 
+use crate::diff;
 use crate::snapshot::{self, Changes};
 use crate::store::{Snapshot, Store};
 use crate::ui;
@@ -26,6 +27,13 @@ enum Command {
         #[arg(short = 'n', long)]
         limit: Option<usize>,
     },
+    Diff {
+        #[arg(value_name = "ref")]
+        spec: String,
+        file: Option<String>,
+        #[arg(long, value_name = "ref")]
+        to: Option<String>,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -34,6 +42,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Init => cmd_init(&root),
         Command::Save { message } => cmd_save(&root, message.as_deref()),
         Command::Log { limit } => cmd_log(&root, limit),
+        Command::Diff { spec, file, to } => cmd_diff(&root, &spec, file.as_deref(), to.as_deref()),
     }
 }
 
@@ -95,6 +104,17 @@ fn cmd_log(root: &Path, limit: Option<usize>) -> Result<()> {
             snapshot::compare(&history[idx - 1].files, &snap.files).total()
         };
         println!("{}", format_log_line(snap, changed, now));
+    }
+    Ok(())
+}
+
+fn cmd_diff(root: &Path, spec: &str, file: Option<&str>, to: Option<&str>) -> Result<()> {
+    let store = Store::open(root)?;
+    let diffs = diff::run(&store, root, spec, file, to)?;
+    if diffs.is_empty() {
+        println!("no differences");
+    } else {
+        println!("{}", diffs.join("\n"));
     }
     Ok(())
 }

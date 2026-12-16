@@ -36,6 +36,10 @@ pub fn bold(s: &str) -> String {
     s.bold().to_string()
 }
 
+pub fn cyan(s: &str) -> String {
+    s.cyan().to_string()
+}
+
 #[allow(dead_code)]
 pub fn relative_time(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let secs = (now - then).num_seconds().max(0);
