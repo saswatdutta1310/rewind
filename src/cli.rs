@@ -4,7 +4,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 
 use crate::diff;
 use crate::run;
@@ -75,6 +76,9 @@ enum Command {
         dry_run: bool,
     },
     Stats,
+    Completions {
+        shell: Shell,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -106,6 +110,10 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Show { spec, file } => cmd_show(&root, &spec, &file),
         Command::Prune { keep_last, dry_run } => cmd_prune(&root, keep_last, dry_run),
         Command::Stats => cmd_stats(&root),
+        Command::Completions { shell } => {
+            generate_completions(shell, &mut std::io::stdout());
+            Ok(())
+        }
     }
 }
 
@@ -411,6 +419,11 @@ pub fn format_stats(stats: &StoreStats) -> String {
     )
 }
 
+fn generate_completions(shell: Shell, out: &mut dyn Write) {
+    let mut cmd = Cli::command();
+    generate(shell, &mut cmd, "rewind", out);
+}
+
 fn print_skipped(skipped: &[String]) {
     for item in skipped {
         eprintln!("skipped: {item}");
@@ -626,5 +639,25 @@ mod tests {
             format_stats(&zero_disk),
             "0 snapshots | 0 files | 0 objects | history 0 B on disk | 0 B as full copies"
         );
+    }
+
+    #[test]
+    fn generates_non_empty_completions_for_every_shell() {
+        for shell in [
+            Shell::Bash,
+            Shell::Zsh,
+            Shell::Fish,
+            Shell::PowerShell,
+            Shell::Elvish,
+        ] {
+            let mut buf = Vec::new();
+            generate_completions(shell, &mut buf);
+            let script = String::from_utf8(buf).unwrap();
+            assert!(!script.is_empty(), "empty completion for {shell:?}");
+            assert!(
+                script.contains("rewind"),
+                "missing 'rewind' in completion for {shell:?}"
+            );
+        }
     }
 }
