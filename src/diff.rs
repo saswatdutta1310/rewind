@@ -78,7 +78,7 @@ pub fn format_file_diff(old: &[u8], new: &[u8], path: &str) -> Option<String> {
 enum Side<'a> {
     Snapshot {
         store: &'a Store,
-        files: &'a BTreeMap<String, String>,
+        files: BTreeMap<String, String>,
     },
     WorkingTree {
         root: &'a Path,
@@ -118,11 +118,133 @@ pub fn run(
     file: Option<&str>,
     to: Option<&str>,
 ) -> Result<Vec<String>> {
+    let (old_side, new_side, paths) = load_sides(store, root, spec, file, to)?;
+    let mut outputs = Vec::new();
+    for path in paths {
+        if same_hash(old_side.files(), new_side.files(), &path) {
+            continue;
+        }
+        let old_bytes = old_side.read(&path)?;
+        let new_bytes = new_side.read(&path)?;
+        if let Some(rendered) = format_file_diff(&old_bytes, &new_bytes, &path) {
+            outputs.push(rendered);
+        }
+    }
+    Ok(outputs)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub path: String,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub binary: bool,
+}
+
+pub fn run_stat(
+    store: &Store,
+    root: &Path,
+    spec: &str,
+    file: Option<&str>,
+    to: Option<&str>,
+) -> Result<Vec<String>> {
+    let (old_side, new_side, paths) = load_sides(store, root, spec, file, to)?;
+    let mut stats = Vec::new();
+    for path in paths {
+        if same_hash(old_side.files(), new_side.files(), &path) {
+            continue;
+        }
+        let old_bytes = old_side.read(&path)?;
+        let new_bytes = new_side.read(&path)?;
+        if old_bytes == new_bytes {
+            continue;
+        }
+        if is_binary(&old_bytes) || is_binary(&new_bytes) {
+            stats.push(FileStat {
+                path,
+                insertions: 0,
+                deletions: 0,
+                binary: true,
+            });
+        } else {
+            let old_str = std::str::from_utf8(&old_bytes).unwrap_or("");
+            let new_str = std::str::from_utf8(&new_bytes).unwrap_or("");
+            let (insertions, deletions) = line_counts(old_str, new_str);
+            stats.push(FileStat {
+                path,
+                insertions,
+                deletions,
+                binary: false,
+            });
+        }
+    }
+    Ok(format_stat(&stats))
+}
+
+pub fn format_stat(stats: &[FileStat]) -> Vec<String> {
+    const MAX_BAR: usize = 40;
+    if stats.is_empty() {
+        return Vec::new();
+    }
+    let width = stats.iter().map(|s| s.path.len()).max().unwrap_or(0);
+    let mut lines = Vec::with_capacity(stats.len() + 1);
+    let mut total_ins = 0;
+    let mut total_del = 0;
+
+    for s in stats {
+        if s.binary {
+            lines.push(format!("{:<width$} | binary", s.path));
+            continue;
+        }
+        total_ins += s.insertions;
+        total_del += s.deletions;
+        let total = s.insertions + s.deletions;
+        let (plus, minus) = scale_bar(s.insertions, s.deletions, MAX_BAR);
+        let bar = format!(
+            "{}{}",
+            ui::green(&"+".repeat(plus)),
+            ui::red(&"-".repeat(minus))
+        );
+        lines.push(format!("{:<width$} | {total} {bar}", s.path));
+    }
+
+    lines.push(format!(
+        "{} changed, {}(+), {}(-)",
+        ui::plural(stats.len(), "file"),
+        ui::plural(total_ins, "insertion"),
+        ui::plural(total_del, "deletion"),
+    ));
+    lines
+}
+
+fn scale_bar(insertions: usize, deletions: usize, max_width: usize) -> (usize, usize) {
+    let total = insertions + deletions;
+    if total <= max_width {
+        return (insertions, deletions);
+    }
+    if insertions == 0 {
+        return (0, max_width);
+    }
+    if deletions == 0 {
+        return (max_width, 0);
+    }
+    let plus = ((insertions * max_width + total / 2) / total).clamp(1, max_width - 1);
+    (plus, max_width - plus)
+}
+
+fn load_sides<'a>(
+    store: &'a Store,
+    root: &'a Path,
+    spec: &str,
+    file: Option<&str>,
+    to: Option<&str>,
+) -> Result<(Side<'a>, Side<'a>, Vec<String>)> {
     let history = store.load_history()?;
     let old_snap = snapshot::resolve_ref(&history, spec)?;
+    let old_files = old_snap.files.clone();
     let old_side = Side::Snapshot {
         store,
-        files: &old_snap.files,
+        files: old_files,
     };
 
     let new_side = match to {
@@ -130,7 +252,7 @@ pub fn run(
             let new_snap = snapshot::resolve_ref(&history, to_spec)?;
             Side::Snapshot {
                 store,
-                files: &new_snap.files,
+                files: new_snap.files.clone(),
             }
         }
         None => {
@@ -143,20 +265,11 @@ pub fn run(
     };
 
     let paths = collect_paths(old_side.files(), new_side.files(), file);
-    let mut outputs = Vec::new();
-    for path in paths {
-        if let (Some(h1), Some(h2)) = (old_side.files().get(&path), new_side.files().get(&path))
-            && h1 == h2
-        {
-            continue;
-        }
-        let old_bytes = old_side.read(&path)?;
-        let new_bytes = new_side.read(&path)?;
-        if let Some(rendered) = format_file_diff(&old_bytes, &new_bytes, &path) {
-            outputs.push(rendered);
-        }
-    }
-    Ok(outputs)
+    Ok((old_side, new_side, paths))
+}
+
+fn same_hash(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>, path: &str) -> bool {
+    matches!((old.get(path), new.get(path)), (Some(h1), Some(h2)) if h1 == h2)
 }
 
 fn collect_paths(
@@ -227,5 +340,39 @@ mod tests {
         assert_eq!(line_counts("a\nb\nc\n", "a\nb\nc\n"), (0, 0));
         assert_eq!(line_counts("a\nb\nc\n", "a\nx\ny\nc\n"), (2, 1));
         assert_eq!(line_counts("", "one\ntwo\n"), (2, 0));
+    }
+
+    #[test]
+    fn stat_scales_bar_and_formats_summary_without_color() {
+        colored::control::set_override(false);
+        let stats = vec![
+            FileStat {
+                path: "src/main.rs".into(),
+                insertions: 6,
+                deletions: 6,
+                binary: false,
+            },
+            FileStat {
+                path: "big.txt".into(),
+                insertions: 99,
+                deletions: 1,
+                binary: false,
+            },
+            FileStat {
+                path: "logo.png".into(),
+                insertions: 0,
+                deletions: 0,
+                binary: true,
+            },
+        ];
+
+        let lines = format_stat(&stats);
+        assert_eq!(lines[0], "src/main.rs | 12 ++++++------");
+        assert_eq!(lines[1], format!("big.txt     | 100 {}-", "+".repeat(39)));
+        assert_eq!(lines[2], "logo.png    | binary");
+        assert_eq!(
+            lines[3],
+            "3 files changed, 105 insertions(+), 7 deletions(-)"
+        );
     }
 }

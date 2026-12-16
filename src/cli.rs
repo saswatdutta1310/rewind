@@ -37,6 +37,8 @@ enum Command {
         file: Option<String>,
         #[arg(long, value_name = "ref")]
         to: Option<String>,
+        #[arg(long)]
+        stat: bool,
     },
     Restore {
         #[arg(value_name = "ref")]
@@ -74,7 +76,12 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Init => cmd_init(&root),
         Command::Save { message } => cmd_save(&root, message.as_deref()),
         Command::Log { limit } => cmd_log(&root, limit),
-        Command::Diff { spec, file, to } => cmd_diff(&root, &spec, file.as_deref(), to.as_deref()),
+        Command::Diff {
+            spec,
+            file,
+            to,
+            stat,
+        } => cmd_diff(&root, &spec, file.as_deref(), to.as_deref(), stat),
         Command::Restore {
             spec,
             file,
@@ -155,13 +162,23 @@ fn cmd_log(root: &Path, limit: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_diff(root: &Path, spec: &str, file: Option<&str>, to: Option<&str>) -> Result<()> {
+fn cmd_diff(
+    root: &Path,
+    spec: &str,
+    file: Option<&str>,
+    to: Option<&str>,
+    stat: bool,
+) -> Result<()> {
     let store = Store::open(root)?;
-    let diffs = diff::run(&store, root, spec, file, to)?;
-    if diffs.is_empty() {
+    let lines = if stat {
+        diff::run_stat(&store, root, spec, file, to)?
+    } else {
+        diff::run(&store, root, spec, file, to)?
+    };
+    if lines.is_empty() {
         println!("no differences");
     } else {
-        println!("{}", diffs.join("\n"));
+        println!("{}", lines.join("\n"));
     }
     Ok(())
 }
