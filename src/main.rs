@@ -1,3 +1,5 @@
+#[cfg_attr(not(test), allow(dead_code))]
+mod store;
 mod ui;
 
 fn version_string() -> String {
