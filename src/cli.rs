@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 
@@ -57,6 +58,14 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    History {
+        file: String,
+    },
+    Show {
+        #[arg(value_name = "ref")]
+        spec: String,
+        file: String,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -79,6 +88,8 @@ pub fn run(cli: Cli) -> Result<()> {
             ignore_case,
             limit,
         } => cmd_grep(&root, &text, ignore_case, limit),
+        Command::History { file } => cmd_history(&root, &file),
+        Command::Show { spec, file } => cmd_show(&root, &spec, &file),
     }
 }
 
@@ -243,6 +254,85 @@ fn cmd_grep(root: &Path, text: &str, ignore_case: bool, limit: usize) -> Result<
     Ok(())
 }
 
+fn cmd_history(root: &Path, file: &str) -> Result<()> {
+    let store = Store::open(root)?;
+    let history = store.load_history()?;
+    let rel = snapshot::normalize_rel(file);
+    let lines = file_history_lines(&store, &history, &rel, Utc::now())?;
+    if lines.is_empty() {
+        println!("{rel} has no history");
+    } else {
+        println!("{}", lines.join("\n"));
+    }
+    Ok(())
+}
+
+fn file_history_lines(
+    store: &Store,
+    history: &[Snapshot],
+    rel: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut prev_hash: Option<&str> = None;
+
+    for snap in history {
+        let curr_hash = snap.files.get(rel).map(String::as_str);
+        if curr_hash == prev_hash {
+            continue;
+        }
+        let change = match (prev_hash, curr_hash) {
+            (None, Some(_)) => String::from("added"),
+            (Some(_), None) => String::from("deleted"),
+            (Some(old_h), Some(new_h)) => {
+                let old_bytes = store.get_blob(old_h)?;
+                let new_bytes = store.get_blob(new_h)?;
+                if diff::is_binary(&old_bytes) || diff::is_binary(&new_bytes) {
+                    String::from("binary")
+                } else {
+                    let old_str = std::str::from_utf8(&old_bytes)?;
+                    let new_str = std::str::from_utf8(&new_bytes)?;
+                    let (ins, del) = diff::line_counts(old_str, new_str);
+                    format!("+{ins} -{del}")
+                }
+            }
+            (None, None) => continue,
+        };
+        let id = ui::yellow(&format!("#{}", snap.id));
+        let time = ui::dim(&ui::relative_time(snap.timestamp, now));
+        lines.push(format!("{id}  {time}  {change}  {}", snap.message));
+        prev_hash = curr_hash;
+    }
+
+    lines.reverse();
+    Ok(lines)
+}
+
+fn cmd_show(root: &Path, spec: &str, file: &str) -> Result<()> {
+    let store = Store::open(root)?;
+    let bytes = read_file_at(&store, spec, file)?;
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(&bytes)
+        .context("failed to write to stdout")?;
+    stdout.flush().context("failed to flush stdout")?;
+    Ok(())
+}
+
+fn read_file_at(store: &Store, spec: &str, file: &str) -> Result<Vec<u8>> {
+    let history = store.load_history()?;
+    let snap = snapshot::resolve_ref(&history, spec)?;
+    let rel = snapshot::normalize_rel(file);
+    let hash = snap
+        .files
+        .get(&rel)
+        .with_context(|| format!("{rel} not found in #{}", snap.id))?;
+    if hash.is_empty() {
+        bail!("{rel} not found in #{}", snap.id);
+    }
+    store.get_blob(hash)
+}
+
 fn print_skipped(skipped: &[String]) {
     for item in skipped {
         eprintln!("skipped: {item}");
@@ -359,5 +449,71 @@ mod tests {
             ui::format_changes(&dirty, usize::MAX),
             vec!["+ new.rs", "~ main.rs", "- old.rs"]
         );
+    }
+
+    #[test]
+    fn file_history_tracks_add_edit_and_delete() {
+        colored::control::set_override(false);
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let h1 = store.put_blob(b"one\ntwo\n").unwrap();
+        let h2 = store.put_blob(b"one\nTWO\nthree\n").unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let history = vec![
+            Snapshot {
+                id: 1,
+                timestamp: now - chrono::Duration::days(3),
+                message: "create".into(),
+                files: BTreeMap::from([(String::from("a.txt"), h1)]),
+            },
+            Snapshot {
+                id: 2,
+                timestamp: now - chrono::Duration::hours(2),
+                message: "edit".into(),
+                files: BTreeMap::from([(String::from("a.txt"), h2)]),
+            },
+            Snapshot {
+                id: 3,
+                timestamp: now - chrono::Duration::minutes(5),
+                message: "remove".into(),
+                files: BTreeMap::new(),
+            },
+        ];
+
+        let lines = file_history_lines(&store, &history, "a.txt", now).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "#3  5m ago  deleted  remove",
+                "#2  2h ago  +2 -1  edit",
+                "#1  3d ago  added  create",
+            ]
+        );
+        assert!(
+            file_history_lines(&store, &history, "missing.txt", now)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn show_returns_exact_bytes_and_errors_when_missing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let raw = b"\x00\xffno-newline";
+        let hash = store.put_blob(raw).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let history = vec![Snapshot {
+            id: 1,
+            timestamp: now,
+            message: "bin".into(),
+            files: BTreeMap::from([(String::from("dir/bin.dat"), hash)]),
+        }];
+        store.save_history(&history).unwrap();
+
+        assert_eq!(read_file_at(&store, "1", "./dir\\bin.dat").unwrap(), raw);
+        assert!(read_file_at(&store, "1", "missing.txt").is_err());
+        assert!(read_file_at(&store, "99", "dir/bin.dat").is_err());
     }
 }

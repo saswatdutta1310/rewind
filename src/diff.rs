@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use similar::TextDiff;
+use similar::{ChangeTag, TextDiff};
 
 use crate::snapshot;
 use crate::store::Store;
@@ -17,6 +17,19 @@ pub fn diff_text(old: &str, new: &str, path: &str) -> String {
         .context_radius(3)
         .header(&format!("--- a/{path}"), &format!("+++ b/{path}"))
         .to_string()
+}
+
+pub fn line_counts(old: &str, new: &str) -> (usize, usize) {
+    let mut inserted = 0;
+    let mut deleted = 0;
+    for change in TextDiff::from_lines(old, new).iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => inserted += 1,
+            ChangeTag::Delete => deleted += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    (inserted, deleted)
 }
 
 pub fn is_binary(bytes: &[u8]) -> bool {
@@ -207,5 +220,12 @@ mod tests {
         assert!(deleted.contains("--- a/old.txt"));
         assert!(deleted.contains("+++ b/old.txt"));
         assert!(deleted.contains("-bye"));
+    }
+
+    #[test]
+    fn counts_inserted_and_deleted_lines() {
+        assert_eq!(line_counts("a\nb\nc\n", "a\nb\nc\n"), (0, 0));
+        assert_eq!(line_counts("a\nb\nc\n", "a\nx\ny\nc\n"), (2, 1));
+        assert_eq!(line_counts("", "one\ntwo\n"), (2, 0));
     }
 }
