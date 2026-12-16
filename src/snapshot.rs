@@ -3,10 +3,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use ignore::WalkBuilder;
 
-use crate::store::Store;
+use crate::store::{Snapshot, Store};
 
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -30,6 +31,112 @@ Thumbs.db
 pub struct Scan {
     pub files: BTreeMap<String, String>,
     pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+impl Changes {
+    pub fn total(&self) -> usize {
+        self.added.len() + self.modified.len() + self.deleted.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CreatedSnapshot {
+    pub snapshot: Option<Snapshot>,
+    pub skipped: Vec<String>,
+}
+
+pub fn compare(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Changes {
+    let mut changes = Changes::default();
+    for (path, hash) in new {
+        match old.get(path) {
+            None => changes.added.push(path.clone()),
+            Some(old_hash) if old_hash != hash => changes.modified.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            changes.deleted.push(path.clone());
+        }
+    }
+    changes
+}
+
+pub fn create(store: &Store, root: &Path, message: &str) -> Result<CreatedSnapshot> {
+    let _lock = store.lock()?;
+    create_unlocked(store, root, message)
+}
+
+pub fn create_unlocked(store: &Store, root: &Path, message: &str) -> Result<CreatedSnapshot> {
+    let scan_res = scan(root, Some(store))?;
+    let mut history = store.load_history()?;
+    if let Some(latest) = history.last()
+        && latest.files == scan_res.files
+    {
+        return Ok(CreatedSnapshot {
+            snapshot: None,
+            skipped: scan_res.skipped,
+        });
+    }
+
+    let id = history.last().map_or(1, |s| s.id + 1);
+    let snap = Snapshot {
+        id,
+        timestamp: Utc::now(),
+        message: message.to_string(),
+        files: scan_res.files,
+    };
+    history.push(snap.clone());
+    store.save_history(&history)?;
+    Ok(CreatedSnapshot {
+        snapshot: Some(snap),
+        skipped: scan_res.skipped,
+    })
+}
+
+pub fn resolve_ref<'a>(history: &'a [Snapshot], spec: &str) -> Result<&'a Snapshot> {
+    if history.is_empty() {
+        bail!("history is empty");
+    }
+    if spec == "@" {
+        return Ok(&history[history.len() - 1]);
+    }
+    if let Some(offset_str) = spec.strip_prefix("@~") {
+        let offset: usize = offset_str
+            .parse()
+            .with_context(|| format!("invalid snapshot reference: {spec}"))?;
+        if offset >= history.len() {
+            bail!("no snapshot {spec} (see: rewind log)");
+        }
+        return Ok(&history[history.len() - 1 - offset]);
+    }
+    let raw_id = spec.strip_prefix('#').unwrap_or(spec);
+    let id: u32 = raw_id
+        .parse()
+        .with_context(|| format!("invalid snapshot reference: {spec}"))?;
+    history
+        .iter()
+        .find(|s| s.id == id)
+        .with_context(|| format!("no snapshot {id} (see: rewind log)"))
+}
+
+pub fn normalize_rel(arg: &str) -> String {
+    let mut s = arg.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s
 }
 
 pub fn scan(root: &Path, store: Option<&Store>) -> Result<Scan> {
@@ -251,5 +358,97 @@ mod tests {
             .unwrap()
             .collect();
         assert!(objects.is_empty());
+    }
+
+    #[test]
+    fn unchanged_tree_returns_none_and_changes_create_sequential_ids() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+
+        fs::write(root.join("a.txt"), b"one").unwrap();
+        let first = create(&store, root, "init").unwrap().snapshot.unwrap();
+        assert_eq!(first.id, 1);
+
+        let unchanged = create(&store, root, "noop").unwrap();
+        assert!(unchanged.snapshot.is_none());
+
+        fs::write(root.join("a.txt"), b"two").unwrap();
+        let edited = create(&store, root, "edit").unwrap().snapshot.unwrap();
+        assert_eq!(edited.id, 2);
+
+        fs::write(root.join("b.txt"), b"added").unwrap();
+        let added = create(&store, root, "add").unwrap().snapshot.unwrap();
+        assert_eq!(added.id, 3);
+
+        fs::remove_file(root.join("a.txt")).unwrap();
+        let deleted = create(&store, root, "delete").unwrap().snapshot.unwrap();
+        assert_eq!(deleted.id, 4);
+    }
+
+    #[test]
+    fn compare_reports_sorted_added_modified_deleted() {
+        let old = BTreeMap::from([
+            ("a.txt".to_string(), "h1".to_string()),
+            ("b.txt".to_string(), "h2".to_string()),
+            ("c.txt".to_string(), "h3".to_string()),
+        ]);
+        let new = BTreeMap::from([
+            ("b.txt".to_string(), "h2_changed".to_string()),
+            ("c.txt".to_string(), "h3".to_string()),
+            ("d.txt".to_string(), "h4".to_string()),
+        ]);
+
+        let diff = compare(&old, &new);
+        assert_eq!(diff.added, vec!["d.txt"]);
+        assert_eq!(diff.modified, vec!["b.txt"]);
+        assert_eq!(diff.deleted, vec!["a.txt"]);
+        assert_eq!(diff.total(), 3);
+        assert!(!diff.is_empty());
+        assert!(compare(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn resolve_ref_handles_all_forms_and_errors() {
+        let err = resolve_ref(&[], "@").unwrap_err();
+        assert_eq!(err.to_string(), "history is empty");
+
+        let history = vec![
+            Snapshot {
+                id: 1,
+                timestamp: Utc::now(),
+                message: "first".to_string(),
+                files: BTreeMap::new(),
+            },
+            Snapshot {
+                id: 2,
+                timestamp: Utc::now(),
+                message: "second".to_string(),
+                files: BTreeMap::new(),
+            },
+            Snapshot {
+                id: 5,
+                timestamp: Utc::now(),
+                message: "fifth".to_string(),
+                files: BTreeMap::new(),
+            },
+        ];
+
+        assert_eq!(resolve_ref(&history, "2").unwrap().id, 2);
+        assert_eq!(resolve_ref(&history, "#5").unwrap().id, 5);
+        assert_eq!(resolve_ref(&history, "@").unwrap().id, 5);
+        assert_eq!(resolve_ref(&history, "@~0").unwrap().id, 5);
+        assert_eq!(resolve_ref(&history, "@~1").unwrap().id, 2);
+        assert_eq!(resolve_ref(&history, "@~2").unwrap().id, 1);
+
+        let missing = resolve_ref(&history, "99").unwrap_err();
+        assert_eq!(missing.to_string(), "no snapshot 99 (see: rewind log)");
+        assert!(resolve_ref(&history, "@~3").is_err());
+    }
+
+    #[test]
+    fn normalize_rel_cleans_slashes_and_dot_prefix() {
+        assert_eq!(normalize_rel("./src\\main.rs"), "src/main.rs");
+        assert_eq!(normalize_rel("a\\b\\c.txt"), "a/b/c.txt");
     }
 }
