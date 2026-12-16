@@ -34,6 +34,13 @@ enum Command {
         #[arg(long, value_name = "ref")]
         to: Option<String>,
     },
+    Restore {
+        #[arg(value_name = "ref")]
+        spec: String,
+        file: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -43,6 +50,11 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Save { message } => cmd_save(&root, message.as_deref()),
         Command::Log { limit } => cmd_log(&root, limit),
         Command::Diff { spec, file, to } => cmd_diff(&root, &spec, file.as_deref(), to.as_deref()),
+        Command::Restore {
+            spec,
+            file,
+            dry_run,
+        } => cmd_restore(&root, &spec, file.as_deref(), dry_run),
     }
 }
 
@@ -115,6 +127,45 @@ fn cmd_diff(root: &Path, spec: &str, file: Option<&str>, to: Option<&str>) -> Re
         println!("no differences");
     } else {
         println!("{}", diffs.join("\n"));
+    }
+    Ok(())
+}
+
+fn cmd_restore(root: &Path, spec: &str, file: Option<&str>, dry_run: bool) -> Result<()> {
+    let store = Store::open(root)?;
+    let outcome = snapshot::restore(&store, root, spec, file, dry_run)?;
+    print_skipped(&outcome.skipped);
+
+    if dry_run {
+        if outcome.changes.is_empty() {
+            println!("nothing would change");
+            return Ok(());
+        }
+        for path in &outcome.changes.added {
+            println!("{} {path}", ui::green("+"));
+        }
+        for path in &outcome.changes.modified {
+            println!("{} {path}", ui::yellow("~"));
+        }
+        for path in &outcome.changes.deleted {
+            println!("{} {path}", ui::red("-"));
+        }
+        println!(
+            "Would restore {}, remove {}",
+            ui::plural(outcome.restored, "file"),
+            outcome.removed
+        );
+        return Ok(());
+    }
+
+    let summary = format!(
+        "Restored {}, removed {}",
+        ui::plural(outcome.restored, "file"),
+        outcome.removed
+    );
+    match outcome.safety_id {
+        Some(id) => println!("{summary} (undo: rewind restore {id})"),
+        None => println!("{summary}"),
     }
     Ok(())
 }

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -10,6 +11,7 @@ use ignore::WalkBuilder;
 use crate::store::{Snapshot, Store};
 
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+static RESTORE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_IGNORE: &str = "\
 .git/
@@ -137,6 +139,218 @@ pub fn normalize_rel(arg: &str) -> String {
         s = rest.to_string();
     }
     s
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub restored: usize,
+    pub removed: usize,
+    pub safety_id: Option<u32>,
+    pub changes: Changes,
+    pub skipped: Vec<String>,
+}
+
+pub fn restore(
+    store: &Store,
+    root: &Path,
+    spec: &str,
+    file: Option<&str>,
+    dry_run: bool,
+) -> Result<RestoreOutcome> {
+    if dry_run {
+        return restore_dry_run(store, root, spec, file);
+    }
+
+    let _lock = store.lock()?;
+    let history = store.load_history()?;
+    let target = resolve_ref(&history, spec)?.clone();
+    validate_snapshot_paths(&target)?;
+
+    let target_file = match file {
+        Some(raw) => {
+            let rel = normalize_rel(raw);
+            if !target.files.contains_key(&rel) {
+                bail!("{rel} is not in snapshot #{}", target.id);
+            }
+            Some(rel)
+        }
+        None => None,
+    };
+
+    let safety_msg = format!("before restore to #{}", target.id);
+    let safety = create_unlocked(store, root, &safety_msg)?;
+    let safety_id = safety.snapshot.map(|s| s.id);
+
+    if let Some(rel) = target_file {
+        let hash = &target.files[&rel];
+        let bytes = store.get_blob(hash)?;
+        let dest = join_validated(root, &rel)?;
+        write_file_atomic(&dest, &bytes)?;
+        return Ok(RestoreOutcome {
+            restored: 1,
+            removed: 0,
+            safety_id,
+            changes: Changes {
+                modified: vec![rel],
+                ..Changes::default()
+            },
+            skipped: safety.skipped,
+        });
+    }
+
+    let current = scan(root, None)?;
+    let changes = compare(&current.files, &target.files);
+    let mut restored = 0;
+    for rel in changes.added.iter().chain(&changes.modified) {
+        let hash = &target.files[rel];
+        let bytes = store.get_blob(hash)?;
+        let dest = join_validated(root, rel)?;
+        write_file_atomic(&dest, &bytes)?;
+        restored += 1;
+    }
+
+    let mut removed = 0;
+    for rel in &changes.deleted {
+        let dest = join_validated(root, rel)?;
+        fs::remove_file(&dest).with_context(|| format!("failed to remove {}", dest.display()))?;
+        remove_empty_parents(root, &dest);
+        removed += 1;
+    }
+
+    Ok(RestoreOutcome {
+        restored,
+        removed,
+        safety_id,
+        changes,
+        skipped: safety.skipped,
+    })
+}
+
+fn restore_dry_run(
+    store: &Store,
+    root: &Path,
+    spec: &str,
+    file: Option<&str>,
+) -> Result<RestoreOutcome> {
+    let history = store.load_history()?;
+    let target = resolve_ref(&history, spec)?;
+    validate_snapshot_paths(target)?;
+
+    let current = scan(root, None)?;
+    if let Some(raw) = file {
+        let rel = normalize_rel(raw);
+        let target_hash = target
+            .files
+            .get(&rel)
+            .with_context(|| format!("{rel} is not in snapshot #{}", target.id))?;
+        let mut changes = Changes::default();
+        match current.files.get(&rel) {
+            None => changes.added.push(rel),
+            Some(cur_hash) if cur_hash != target_hash => changes.modified.push(rel),
+            Some(_) => {}
+        }
+        return Ok(RestoreOutcome {
+            restored: changes.added.len() + changes.modified.len(),
+            removed: 0,
+            safety_id: None,
+            changes,
+            skipped: current.skipped,
+        });
+    }
+
+    let changes = compare(&current.files, &target.files);
+    Ok(RestoreOutcome {
+        restored: changes.added.len() + changes.modified.len(),
+        removed: changes.deleted.len(),
+        safety_id: None,
+        changes,
+        skipped: current.skipped,
+    })
+}
+
+fn validate_snapshot_paths(snap: &Snapshot) -> Result<()> {
+    for rel in snap.files.keys() {
+        validate_rel_path(rel)?;
+    }
+    Ok(())
+}
+
+fn validate_rel_path(rel: &str) -> Result<PathBuf> {
+    if rel.is_empty() || rel.split('/').any(str::is_empty) || rel.contains('\\') {
+        bail!("unsafe path in snapshot: {rel}");
+    }
+    if rel == ".rewind" || rel.starts_with(".rewind/") {
+        bail!("unsafe path in snapshot: {rel}");
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            _ => bail!("unsafe path in snapshot: {rel}"),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        bail!("unsafe path in snapshot: {rel}");
+    }
+    Ok(out)
+}
+
+fn join_validated(root: &Path, rel: &str) -> Result<PathBuf> {
+    Ok(root.join(validate_rel_path(rel)?))
+}
+
+fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let existing_perms = fs::metadata(dest).ok().map(|m| m.permissions());
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let seq = RESTORE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".rewind-tmp-{pid}-{seq}"));
+
+    let write_res = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        file.write_all(data)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)
+                .with_context(|| format!("failed to set permissions on {}", tmp.display()))?;
+        }
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("failed to rename {} to {}", tmp.display(), dest.display()));
+    }
+    Ok(())
+}
+
+fn remove_empty_parents(root: &Path, file_path: &Path) {
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir == root {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
 }
 
 pub fn scan(root: &Path, store: Option<&Store>) -> Result<Scan> {
@@ -450,5 +664,124 @@ mod tests {
     fn normalize_rel_cleans_slashes_and_dot_prefix() {
         assert_eq!(normalize_rel("./src\\main.rs"), "src/main.rs");
         assert_eq!(normalize_rel("a\\b\\c.txt"), "a/b/c.txt");
+    }
+
+    #[test]
+    fn whole_tree_restore_deletes_extra_files_and_cleans_empty_dirs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.txt"), b"v1").unwrap();
+        create(&store, root, "first").unwrap();
+
+        fs::write(root.join("src/a.txt"), b"v2").unwrap();
+        fs::create_dir_all(root.join("extra/nested")).unwrap();
+        fs::write(root.join("extra/nested/temp.txt"), b"extra").unwrap();
+        create(&store, root, "second").unwrap();
+
+        let outcome = restore(&store, root, "1", None, false).unwrap();
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(fs::read(root.join("src/a.txt")).unwrap(), b"v1");
+        assert!(!root.join("extra/nested/temp.txt").exists());
+        assert!(!root.join("extra").exists());
+    }
+
+    #[test]
+    fn single_file_restore_and_missing_file_error() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+
+        fs::write(root.join("a.txt"), b"one").unwrap();
+        fs::write(root.join("b.txt"), b"two").unwrap();
+        create(&store, root, "first").unwrap();
+
+        fs::write(root.join("a.txt"), b"one-edited").unwrap();
+        fs::write(root.join("b.txt"), b"two-edited").unwrap();
+
+        let outcome = restore(&store, root, "1", Some("./a.txt"), false).unwrap();
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(outcome.removed, 0);
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"one");
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"two-edited");
+
+        let err = restore(&store, root, "1", Some("missing.txt"), false).unwrap_err();
+        assert_eq!(err.to_string(), "missing.txt is not in snapshot #1");
+    }
+
+    #[test]
+    fn restoring_safety_snapshot_reverts_restore() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+
+        fs::write(root.join("a.txt"), b"original").unwrap();
+        create(&store, root, "snap1").unwrap();
+
+        fs::write(root.join("a.txt"), b"modified-uncommitted").unwrap();
+        fs::write(root.join("new.txt"), b"untracked").unwrap();
+
+        let outcome = restore(&store, root, "1", None, false).unwrap();
+        let safety_id = outcome.safety_id.unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"original");
+        assert!(!root.join("new.txt").exists());
+
+        restore(&store, root, &safety_id.to_string(), None, false).unwrap();
+        assert_eq!(
+            fs::read(root.join("a.txt")).unwrap(),
+            b"modified-uncommitted"
+        );
+        assert_eq!(fs::read(root.join("new.txt")).unwrap(), b"untracked");
+    }
+
+    #[test]
+    fn traversal_path_in_history_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+        let blob = store.put_blob(b"evil").unwrap();
+
+        for bad_path in [
+            "../evil.txt",
+            "/etc/passwd",
+            ".rewind/history.json",
+            "a//b.txt",
+            "a\\b.txt",
+        ] {
+            let snap = Snapshot {
+                id: 1,
+                timestamp: Utc::now(),
+                message: "tampered".to_string(),
+                files: BTreeMap::from([(bad_path.to_string(), blob.clone())]),
+            };
+            store.save_history(&[snap]).unwrap();
+
+            let err = restore(&store, root, "1", None, false).unwrap_err();
+            assert!(err.to_string().contains("unsafe path in snapshot"));
+        }
+    }
+
+    #[test]
+    fn dry_run_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+
+        fs::write(root.join("a.txt"), b"v1").unwrap();
+        create(&store, root, "first").unwrap();
+
+        fs::write(root.join("a.txt"), b"v2").unwrap();
+        fs::write(root.join("extra.txt"), b"extra").unwrap();
+
+        let outcome = restore(&store, root, "1", None, true).unwrap();
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(outcome.removed, 1);
+        assert!(outcome.safety_id.is_none());
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"v2");
+        assert!(root.join("extra.txt").exists());
+        assert_eq!(store.load_history().unwrap().len(), 1);
     }
 }
