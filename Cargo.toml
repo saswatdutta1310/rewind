@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Ctrl+Z for your project folder"
 license = "MIT"
+readme = "README.md"
 keywords = ["snapshot", "history", "undo", "backup", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 
