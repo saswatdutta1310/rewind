@@ -9,6 +9,7 @@ use crate::diff;
 use crate::snapshot::{self, Changes};
 use crate::store::{Snapshot, Store};
 use crate::ui;
+use crate::watcher;
 
 #[derive(Parser)]
 #[command(name = "rewind", version, about = "Ctrl+Z for your project folder")]
@@ -41,6 +42,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    Watch,
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -55,6 +57,7 @@ pub fn run(cli: Cli) -> Result<()> {
             file,
             dry_run,
         } => cmd_restore(&root, &spec, file.as_deref(), dry_run),
+        Command::Watch => cmd_watch(&root),
     }
 }
 
@@ -168,6 +171,11 @@ fn cmd_restore(root: &Path, spec: &str, file: Option<&str>, dry_run: bool) -> Re
         None => println!("{summary}"),
     }
     Ok(())
+}
+
+fn cmd_watch(root: &Path) -> Result<()> {
+    let store = Store::open(root)?;
+    watcher::watch(&store, root)
 }
 
 fn print_skipped(skipped: &[String]) {

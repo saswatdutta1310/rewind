@@ -7,6 +7,7 @@ mod snapshot;
 #[cfg_attr(not(test), allow(dead_code))]
 mod store;
 mod ui;
+mod watcher;
 
 fn main() {
     ui::init();
