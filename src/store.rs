@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,13 @@ impl Drop for LockGuard {
 
 pub struct Store {
     root: PathBuf,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub snapshots: usize,
+    pub objects: usize,
+    pub freed_bytes: u64,
 }
 
 impl Store {
@@ -138,6 +145,64 @@ impl Store {
     fn object_path(&self, hash: &str) -> PathBuf {
         objects_dir(&self.root).join(hash)
     }
+
+    pub fn prune(&self, keep_last: usize, dry_run: bool) -> Result<PruneOutcome> {
+        if keep_last == 0 {
+            bail!("--keep-last must be at least 1");
+        }
+        let _lock = self.lock()?;
+        let history = self.load_history()?;
+        let drop_count = history.len().saturating_sub(keep_last);
+        let kept = &history[drop_count..];
+
+        let referenced: HashSet<&str> = kept
+            .iter()
+            .flat_map(|snap| snap.files.values().map(String::as_str))
+            .collect();
+
+        let obj_dir = objects_dir(&self.root);
+        let entries = fs::read_dir(&obj_dir)
+            .with_context(|| format!("failed to read {}", obj_dir.display()))?;
+
+        let mut unreferenced = Vec::new();
+        let mut freed_bytes = 0u64;
+        for entry_res in entries {
+            let entry =
+                entry_res.with_context(|| format!("failed to read {}", obj_dir.display()))?;
+            let path = entry.path();
+            let meta = entry
+                .metadata()
+                .with_context(|| format!("failed to stat {}", path.display()))?;
+            if meta.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".tmp-") && !is_stale_meta(&meta) {
+                continue;
+            }
+            if !referenced.contains(name_str.as_ref()) {
+                freed_bytes += meta.len();
+                unreferenced.push(path);
+            }
+        }
+
+        if !dry_run {
+            if drop_count > 0 {
+                self.save_history(kept)?;
+            }
+            for path in &unreferenced {
+                fs::remove_file(path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+            }
+        }
+
+        Ok(PruneOutcome {
+            snapshots: drop_count,
+            objects: unreferenced.len(),
+            freed_bytes,
+        })
+    }
 }
 
 fn rewind_dir(root: &Path) -> PathBuf {
@@ -160,13 +225,17 @@ fn remove_if_stale(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
+    is_stale_meta(&meta) && fs::remove_file(path).is_ok()
+}
+
+fn is_stale_meta(meta: &fs::Metadata) -> bool {
     let Ok(modified) = meta.modified() else {
         return false;
     };
     let Ok(age) = SystemTime::now().duration_since(modified) else {
         return false;
     };
-    age > STALE_LOCK_AGE && fs::remove_file(path).is_ok()
+    age > STALE_LOCK_AGE
 }
 
 fn is_valid_hash(hash: &str) -> bool {
@@ -338,5 +407,67 @@ mod tests {
 
         drop(guard);
         let _guard2 = store.lock_with_timeout(Duration::from_millis(80)).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_newest_and_shared_objects_and_rejects_zero() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+
+        let shared = store.put_blob(b"shared content").unwrap();
+        let only_old = store.put_blob(b"old only content").unwrap();
+        let only_new = store.put_blob(b"new only content").unwrap();
+
+        let now = Utc::now();
+        store
+            .save_history(&[
+                Snapshot {
+                    id: 1,
+                    timestamp: now,
+                    message: "s1".into(),
+                    files: BTreeMap::from([
+                        ("shared.txt".into(), shared.clone()),
+                        ("old.txt".into(), only_old.clone()),
+                    ]),
+                },
+                Snapshot {
+                    id: 2,
+                    timestamp: now,
+                    message: "s2".into(),
+                    files: BTreeMap::from([("shared.txt".into(), shared.clone())]),
+                },
+                Snapshot {
+                    id: 3,
+                    timestamp: now,
+                    message: "s3".into(),
+                    files: BTreeMap::from([
+                        ("shared.txt".into(), shared.clone()),
+                        ("new.txt".into(), only_new.clone()),
+                    ]),
+                },
+            ])
+            .unwrap();
+
+        let fresh_tmp = objects_dir(dir.path()).join(".tmp-fresh-1-0");
+        fs::write(&fresh_tmp, b"partial").unwrap();
+
+        let err = store.prune(0, false).unwrap_err();
+        assert!(err.to_string().contains("at least 1"));
+
+        let dry = store.prune(2, true).unwrap();
+        assert_eq!(dry.snapshots, 1);
+        assert_eq!(dry.objects, 1);
+        assert!(dry.freed_bytes > 0);
+        assert_eq!(store.load_history().unwrap().len(), 3);
+        assert!(objects_dir(dir.path()).join(&only_old).exists());
+
+        let real = store.prune(2, false).unwrap();
+        assert_eq!(real, dry);
+        let kept = store.load_history().unwrap();
+        assert_eq!(kept.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(!objects_dir(dir.path()).join(&only_old).exists());
+        assert!(objects_dir(dir.path()).join(&shared).exists());
+        assert!(objects_dir(dir.path()).join(&only_new).exists());
+        assert!(fresh_tmp.exists());
     }
 }

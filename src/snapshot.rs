@@ -92,7 +92,7 @@ pub fn create_unlocked(store: &Store, root: &Path, message: &str) -> Result<Crea
         });
     }
 
-    let id = history.last().map_or(1, |s| s.id + 1);
+    let id = history.iter().map(|s| s.id).max().unwrap_or(0) + 1;
     let snap = Snapshot {
         id,
         timestamp: Utc::now(),
@@ -783,5 +783,25 @@ mod tests {
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"v2");
         assert!(root.join("extra.txt").exists());
         assert_eq!(store.load_history().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn next_id_continues_after_prune() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Store::init(root).unwrap();
+
+        fs::write(root.join("a.txt"), b"v1").unwrap();
+        create(&store, root, "s1").unwrap();
+        fs::write(root.join("a.txt"), b"v2").unwrap();
+        create(&store, root, "s2").unwrap();
+        fs::write(root.join("a.txt"), b"v3").unwrap();
+        create(&store, root, "s3").unwrap();
+
+        store.prune(1, false).unwrap();
+
+        fs::write(root.join("a.txt"), b"v4").unwrap();
+        let next = create(&store, root, "s4").unwrap().snapshot.unwrap();
+        assert_eq!(next.id, 4);
     }
 }

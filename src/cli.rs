@@ -68,6 +68,12 @@ enum Command {
         spec: String,
         file: String,
     },
+    Prune {
+        #[arg(long, value_name = "N")]
+        keep_last: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -97,6 +103,7 @@ pub fn run(cli: Cli) -> Result<()> {
         } => cmd_grep(&root, &text, ignore_case, limit),
         Command::History { file } => cmd_history(&root, &file),
         Command::Show { spec, file } => cmd_show(&root, &spec, &file),
+        Command::Prune { keep_last, dry_run } => cmd_prune(&root, keep_last, dry_run),
     }
 }
 
@@ -348,6 +355,27 @@ fn read_file_at(store: &Store, spec: &str, file: &str) -> Result<Vec<u8>> {
         bail!("{rel} not found in #{}", snap.id);
     }
     store.get_blob(hash)
+}
+
+fn cmd_prune(root: &Path, keep_last: usize, dry_run: bool) -> Result<()> {
+    let store = Store::open(root)?;
+    let outcome = store.prune(keep_last, dry_run)?;
+    if outcome.snapshots == 0 && outcome.objects == 0 {
+        println!("nothing to prune");
+        return Ok(());
+    }
+    let summary = format!(
+        "{} and {}, freed {}",
+        ui::plural(outcome.snapshots, "snapshot"),
+        ui::plural(outcome.objects, "object"),
+        ui::human_size(outcome.freed_bytes),
+    );
+    if dry_run {
+        println!("would remove {summary}");
+    } else {
+        println!("Removed {summary}");
+    }
+    Ok(())
 }
 
 fn print_skipped(skipped: &[String]) {
