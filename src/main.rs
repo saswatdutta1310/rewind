@@ -1,0 +1,20 @@
+fn version_string() -> String {
+    format!("rewind {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn main() {
+    println!("{}", version_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_string;
+
+    #[test]
+    fn prints_package_version() {
+        assert_eq!(
+            version_string(),
+            format!("rewind {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
