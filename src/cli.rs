@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 use crate::diff;
 use crate::run;
+use crate::search;
 use crate::snapshot::{self, Changes};
 use crate::store::{Snapshot, Store};
 use crate::ui;
@@ -49,6 +50,13 @@ enum Command {
         command: Vec<String>,
     },
     Status,
+    Grep {
+        text: String,
+        #[arg(short = 'i', long)]
+        ignore_case: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -66,6 +74,11 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Watch => cmd_watch(&root),
         Command::Run { command } => cmd_run(&root, &command),
         Command::Status => cmd_status(&root),
+        Command::Grep {
+            text,
+            ignore_case,
+            limit,
+        } => cmd_grep(&root, &text, ignore_case, limit),
     }
 }
 
@@ -210,6 +223,23 @@ fn cmd_status(root: &Path) -> Result<()> {
     if !changes.is_empty() {
         ui::print_changes(&changes, usize::MAX);
     }
+    Ok(())
+}
+
+fn cmd_grep(root: &Path, text: &str, ignore_case: bool, limit: usize) -> Result<()> {
+    let store = Store::open(root)?;
+    let history = store.load_history()?;
+    let matches = search::run(&store, &history, text, ignore_case, limit)?;
+    if matches.is_empty() {
+        println!("no matches in {}", ui::plural(history.len(), "snapshot"));
+        return Ok(());
+    }
+    let now = Utc::now();
+    let blocks: Vec<String> = matches
+        .iter()
+        .map(|m| search::format_match(m, now))
+        .collect();
+    println!("{}", blocks.join("\n"));
     Ok(())
 }
 

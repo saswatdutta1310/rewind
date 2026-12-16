@@ -3,6 +3,7 @@ use clap::Parser;
 mod cli;
 mod diff;
 mod run;
+mod search;
 #[cfg_attr(not(test), allow(dead_code))]
 mod snapshot;
 #[cfg_attr(not(test), allow(dead_code))]
