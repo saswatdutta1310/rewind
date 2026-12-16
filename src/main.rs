@@ -1,4 +1,6 @@
 #[cfg_attr(not(test), allow(dead_code))]
+mod snapshot;
+#[cfg_attr(not(test), allow(dead_code))]
 mod store;
 mod ui;
 
