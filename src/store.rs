@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,15 @@ pub struct PruneOutcome {
     pub snapshots: usize,
     pub objects: usize,
     pub freed_bytes: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StoreStats {
+    pub snapshots: usize,
+    pub latest_files: usize,
+    pub objects: usize,
+    pub disk_bytes: u64,
+    pub logical_bytes: u64,
 }
 
 impl Store {
@@ -201,6 +210,54 @@ impl Store {
             snapshots: drop_count,
             objects: unreferenced.len(),
             freed_bytes,
+        })
+    }
+
+    pub fn stats(&self) -> Result<StoreStats> {
+        let history = self.load_history()?;
+        let latest_files = history.last().map_or(0, |s| s.files.len());
+
+        let obj_dir = objects_dir(&self.root);
+        let entries = fs::read_dir(&obj_dir)
+            .with_context(|| format!("failed to read {}", obj_dir.display()))?;
+        let mut objects = 0usize;
+        let mut disk_bytes = 0u64;
+        for entry_res in entries {
+            let entry =
+                entry_res.with_context(|| format!("failed to read {}", obj_dir.display()))?;
+            let path = entry.path();
+            let meta = entry
+                .metadata()
+                .with_context(|| format!("failed to stat {}", path.display()))?;
+            if meta.is_dir() || entry.file_name().to_string_lossy().starts_with(".tmp-") {
+                continue;
+            }
+            objects += 1;
+            disk_bytes += meta.len();
+        }
+
+        let mut decoded_sizes: HashMap<&str, u64> = HashMap::new();
+        let mut logical_bytes = 0u64;
+        for snap in &history {
+            for hash in snap.files.values() {
+                let size = match decoded_sizes.get(hash.as_str()) {
+                    Some(&sz) => sz,
+                    None => {
+                        let sz = self.get_blob(hash)?.len() as u64;
+                        decoded_sizes.insert(hash.as_str(), sz);
+                        sz
+                    }
+                };
+                logical_bytes += size;
+            }
+        }
+
+        Ok(StoreStats {
+            snapshots: history.len(),
+            latest_files,
+            objects,
+            disk_bytes,
+            logical_bytes,
         })
     }
 }
@@ -469,5 +526,41 @@ mod tests {
         assert!(objects_dir(dir.path()).join(&shared).exists());
         assert!(objects_dir(dir.path()).join(&only_new).exists());
         assert!(fresh_tmp.exists());
+    }
+
+    #[test]
+    fn stats_counts_objects_and_logical_size() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let data = vec![b'x'; 4096];
+        let hash = store.put_blob(&data).unwrap();
+        let now = Utc::now();
+
+        store
+            .save_history(&[
+                Snapshot {
+                    id: 1,
+                    timestamp: now,
+                    message: "s1".into(),
+                    files: BTreeMap::from([
+                        ("a.txt".into(), hash.clone()),
+                        ("b.txt".into(), hash.clone()),
+                    ]),
+                },
+                Snapshot {
+                    id: 2,
+                    timestamp: now,
+                    message: "s2".into(),
+                    files: BTreeMap::from([("a.txt".into(), hash)]),
+                },
+            ])
+            .unwrap();
+
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.snapshots, 2);
+        assert_eq!(stats.latest_files, 1);
+        assert_eq!(stats.objects, 1);
+        assert!(stats.disk_bytes > 0);
+        assert_eq!(stats.logical_bytes, 3 * 4096);
     }
 }

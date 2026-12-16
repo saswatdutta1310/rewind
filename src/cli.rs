@@ -10,7 +10,7 @@ use crate::diff;
 use crate::run;
 use crate::search;
 use crate::snapshot::{self, Changes};
-use crate::store::{Snapshot, Store};
+use crate::store::{Snapshot, Store, StoreStats};
 use crate::ui;
 use crate::watcher;
 
@@ -74,6 +74,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    Stats,
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -104,6 +105,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::History { file } => cmd_history(&root, &file),
         Command::Show { spec, file } => cmd_show(&root, &spec, &file),
         Command::Prune { keep_last, dry_run } => cmd_prune(&root, keep_last, dry_run),
+        Command::Stats => cmd_stats(&root),
     }
 }
 
@@ -378,6 +380,37 @@ fn cmd_prune(root: &Path, keep_last: usize, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_stats(root: &Path) -> Result<()> {
+    let store = Store::open(root)?;
+    let stats = store.stats()?;
+    println!("{}", format_stats(&stats));
+    Ok(())
+}
+
+pub fn format_stats(stats: &StoreStats) -> String {
+    let full = if stats.disk_bytes > 0 {
+        let ratio = stats.logical_bytes as f64 / stats.disk_bytes as f64;
+        if ratio >= 1.1 {
+            format!(
+                "{} as full copies ({ratio:.1}x smaller)",
+                ui::human_size(stats.logical_bytes)
+            )
+        } else {
+            format!("{} as full copies", ui::human_size(stats.logical_bytes))
+        }
+    } else {
+        format!("{} as full copies", ui::human_size(stats.logical_bytes))
+    };
+
+    format!(
+        "{} | {} | {} | history {} on disk | {full}",
+        ui::plural(stats.snapshots, "snapshot"),
+        ui::plural(stats.latest_files, "file"),
+        ui::plural(stats.objects, "object"),
+        ui::human_size(stats.disk_bytes),
+    )
+}
+
 fn print_skipped(skipped: &[String]) {
     for item in skipped {
         eprintln!("skipped: {item}");
@@ -560,5 +593,38 @@ mod tests {
         assert_eq!(read_file_at(&store, "1", "./dir\\bin.dat").unwrap(), raw);
         assert!(read_file_at(&store, "1", "missing.txt").is_err());
         assert!(read_file_at(&store, "99", "dir/bin.dat").is_err());
+    }
+
+    #[test]
+    fn formats_stats_sizes_and_ratio() {
+        let with_ratio = StoreStats {
+            snapshots: 12,
+            latest_files: 340,
+            objects: 85,
+            disk_bytes: 4_300_000,
+            logical_bytes: 64_800_000,
+        };
+        assert_eq!(
+            format_stats(&with_ratio),
+            "12 snapshots | 340 files | 85 objects | history 4.1 MB on disk | 61.8 MB as full copies (15.1x smaller)"
+        );
+
+        let small_ratio = StoreStats {
+            snapshots: 1,
+            latest_files: 1,
+            objects: 1,
+            disk_bytes: 1000,
+            logical_bytes: 1050,
+        };
+        assert_eq!(
+            format_stats(&small_ratio),
+            "1 snapshot | 1 file | 1 object | history 1000 B on disk | 1.0 KB as full copies"
+        );
+
+        let zero_disk = StoreStats::default();
+        assert_eq!(
+            format_stats(&zero_disk),
+            "0 snapshots | 0 files | 0 objects | history 0 B on disk | 0 B as full copies"
+        );
     }
 }
