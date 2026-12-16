@@ -1,12 +1,38 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 const ZSTD_LEVEL: i32 = 3;
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub id: u32,
+    pub timestamp: DateTime<Utc>,
+    pub message: String,
+    pub files: BTreeMap<String, String>,
+}
+
+pub struct LockGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 pub struct Store {
     root: PathBuf,
@@ -18,7 +44,9 @@ impl Store {
         let objects = objects_dir(&root);
         fs::create_dir_all(&objects)
             .with_context(|| format!("failed to create {}", objects.display()))?;
-        Ok(Self { root })
+        let store = Self { root };
+        store.save_history(&[])?;
+        Ok(store)
     }
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -38,7 +66,7 @@ impl Store {
 
         let compressed =
             zstd::stream::encode_all(bytes, ZSTD_LEVEL).context("failed to compress blob")?;
-        write_atomic(&objects_dir(&self.root), &dest, &hash, &compressed)?;
+        write_atomic(&objects_dir(&self.root), &dest, &hash, &compressed, true)?;
         Ok(hash)
     }
 
@@ -51,6 +79,60 @@ impl Store {
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         zstd::stream::decode_all(compressed.as_slice())
             .with_context(|| format!("failed to decompress {}", path.display()))
+    }
+
+    pub fn load_history(&self) -> Result<Vec<Snapshot>> {
+        let path = history_path(&self.root);
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse history file {}", path.display()))
+    }
+
+    pub fn save_history(&self, snapshots: &[Snapshot]) -> Result<()> {
+        let path = history_path(&self.root);
+        let json =
+            serde_json::to_string_pretty(snapshots).context("failed to serialize history")?;
+        write_atomic(
+            &rewind_dir(&self.root),
+            &path,
+            "history",
+            json.as_bytes(),
+            false,
+        )
+    }
+
+    pub fn lock(&self) -> Result<LockGuard> {
+        self.lock_with_timeout(LOCK_TIMEOUT)
+    }
+
+    pub fn lock_with_timeout(&self, timeout: Duration) -> Result<LockGuard> {
+        let path = lock_path(&self.root);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(LockGuard { path }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    if remove_if_stale(&path) {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        bail!("another rewind process is using this folder");
+                    }
+                    thread::sleep(LOCK_RETRY_INTERVAL.min(deadline - now));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to create lock {}", path.display()));
+                }
+            }
+        }
     }
 
     fn object_path(&self, hash: &str) -> PathBuf {
@@ -66,14 +148,41 @@ fn objects_dir(root: &Path) -> PathBuf {
     rewind_dir(root).join("objects")
 }
 
+fn history_path(root: &Path) -> PathBuf {
+    rewind_dir(root).join("history.json")
+}
+
+fn lock_path(root: &Path) -> PathBuf {
+    rewind_dir(root).join("lock")
+}
+
+fn remove_if_stale(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(age) = SystemTime::now().duration_since(modified) else {
+        return false;
+    };
+    age > STALE_LOCK_AGE && fs::remove_file(path).is_ok()
+}
+
 fn is_valid_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn write_atomic(dir: &Path, dest: &Path, hash: &str, data: &[u8]) -> Result<()> {
+fn write_atomic(
+    dir: &Path,
+    dest: &Path,
+    label: &str,
+    data: &[u8],
+    ignore_existing: bool,
+) -> Result<()> {
     let pid = std::process::id();
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".tmp-{hash}-{pid}-{seq}"));
+    let tmp = dir.join(format!(".tmp-{label}-{pid}-{seq}"));
 
     let write_res = (|| -> Result<()> {
         let mut file = OpenOptions::new()
@@ -96,7 +205,7 @@ fn write_atomic(dir: &Path, dest: &Path, hash: &str, data: &[u8]) -> Result<()> 
     if let Err(err) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
         // Another writer may have placed the identical content-addressed object first.
-        if dest.exists() {
+        if ignore_existing && dest.exists() {
             return Ok(());
         }
         return Err(err)
@@ -172,5 +281,62 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let err = Store::open(dir.path()).err().unwrap();
         assert_eq!(err.to_string(), "not a rewind folder (run: rewind init)");
+    }
+
+    #[test]
+    fn save_and_load_history_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        assert!(store.load_history().unwrap().is_empty());
+
+        let mut files = BTreeMap::new();
+        files.insert("src/main.rs".to_string(), "a".repeat(64));
+        let snap = Snapshot {
+            id: 1,
+            timestamp: Utc::now(),
+            message: "initial".to_string(),
+            files,
+        };
+
+        store.save_history(std::slice::from_ref(&snap)).unwrap();
+        assert_eq!(store.load_history().unwrap(), vec![snap]);
+    }
+
+    #[test]
+    fn missing_history_returns_empty() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        fs::remove_file(history_path(dir.path())).unwrap();
+        assert!(store.load_history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_history_json_names_file() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+        let path = history_path(dir.path());
+        fs::write(&path, "{not valid json").unwrap();
+
+        let err = store.load_history().unwrap_err();
+        assert!(err.to_string().contains("history.json"));
+    }
+
+    #[test]
+    fn lock_blocks_second_caller_until_dropped() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(dir.path()).unwrap();
+
+        let guard = store.lock().unwrap();
+        let err = store
+            .lock_with_timeout(Duration::from_millis(80))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "another rewind process is using this folder"
+        );
+
+        drop(guard);
+        let _guard2 = store.lock_with_timeout(Duration::from_millis(80)).unwrap();
     }
 }
